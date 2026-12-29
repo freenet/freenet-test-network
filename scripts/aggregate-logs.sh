@@ -106,18 +106,16 @@ collect_logs() {
     for peer_dir in "$LOG_DIR"/*/; do
         if [[ -d "$peer_dir" ]]; then
             peer_name=$(basename "$peer_dir")
-            log_file="$peer_dir/peer.log"
+            log_file="${peer_dir}peer.log"
 
-            # Skip if no log file
+            # Containers are not a substitute: their names do not say which log
+            # directory they belong to, and several networks can be running.
             if [[ ! -f "$log_file" ]]; then
-                # Try Docker log collection for running containers
-                if docker ps --filter "name=freenet-nat.*${peer_name}" --format "{{.Names}}" 2>/dev/null | grep -q .; then
-                    container=$(docker ps --filter "name=freenet-nat.*${peer_name}" --format "{{.Names}}" | head -1)
-                    if [[ -n "$container" ]]; then
-                        docker logs "$container" 2>&1 | label_lines "$peer_name" >> "$tmpfile" ||
-                            echo "Warning: could not read the logs of $container" >&2
-                    fi
+                # The log of a remote peer is downloaded to <id>-cache instead
+                if [[ -d "${peer_dir%/}-cache" ]]; then
+                    continue
                 fi
+                echo "Warning: $peer_name is left out: $log_file not found (for a running container, use docker logs)" >&2
                 continue
             fi
 
