@@ -225,7 +225,8 @@ async fn main() -> anyhow::Result<()> {
     let network = TestNetwork::builder()
         .gateways(1)                                        // Local gateway
         .peers(2)                                            // 2 regular peers
-        .peer_location(2, PeerLocation::Remote(remote))     // Make peer #2 remote
+        // The index counts the gateway first, so 2 is the second regular peer, peer(1)
+        .peer_location(2, PeerLocation::Remote(remote))
         .build()
         .await?;
 

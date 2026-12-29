@@ -66,11 +66,7 @@ impl Fixture {
     fn lines(&self, script: &str, args: &[&str]) -> Vec<String> {
         let out = self.run(script, args);
         assert!(out.status.success(), "{out:?}");
-        String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect()
+        stdout_lines(out.stdout)
     }
 
     fn aggregate(&self, args: &[&str]) -> Vec<String> {
@@ -89,6 +85,11 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+fn stdout_lines(stdout: Vec<u8>) -> Vec<String> {
+    let text = String::from_utf8(stdout).unwrap();
+    text.lines().map(str::to_owned).collect()
 }
 
 /// The trace's log lines: those that start with a peer label.
@@ -173,7 +174,7 @@ fn trace_rejects_a_missing_log_directory() {
 fn docker_trace_skips_containers_without_the_transaction() {
     let f = Fixture::new("docker-missing");
     f.fake_docker(&format!(
-        r#"case "$1 ${{*: -1}}" in
+        r#"case "$1 ${{!#}}" in
     ps*) printf '%s\n' freenet-nat-x-router-1 freenet-nat-x-gone-1 freenet-nat-x-gw-0 freenet-nat-x-peer-1 ;;
     *router-1) echo 'router ready' ;;
     *gone-1) echo 'No such container' >&2; exit 1 ;;
@@ -181,7 +182,14 @@ fn docker_trace_skips_containers_without_the_transaction() {
     *peer-1) echo '2025-11-27T00:00:01.000000Z  INFO tx={TX}' >&2 ;;
 esac"#
     ));
-    let out = f.lines("trace-tx.sh", &[TX]);
+    let out = f.run("trace-tx.sh", &[TX]);
+    assert!(out.status.success(), "{out:?}");
+    let warnings = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        warnings,
+        "Warning: could not read the logs of freenet-nat-x-gone-1\n"
+    );
+    let out = stdout_lines(out.stdout);
     assert_eq!(
         messages(&out),
         [
@@ -229,6 +237,42 @@ fn aggregate_merges_peers_by_time() {
         f.aggregate(&["--peer", "peer1", "--grep", "INFO b"]),
         ["[peer1] 2025-11-27T00:00:02.000000Z  INFO b"]
     );
+}
+
+/// Freenet logs with tracing-subscriber's `pretty` format: two spaces, a coloured
+/// timestamp, then indented detail lines and a blank line.
+#[test]
+fn scripts_understand_the_format_freenet_writes() {
+    let entry = |second: u32, text: &str| {
+        format!(
+            "  \x1b[2m2025-11-27T00:00:0{second}.000000Z\x1b[0m \x1b[32m INFO\x1b[0m {text}\n\
+             \x20   \x1b[2;3mat\x1b[0m src/node.rs:1\n\n"
+        )
+    };
+    let f = Fixture::new("pretty");
+    f.peer_log("gw0", &(entry(1, TX) + &entry(3, TX)));
+    f.peer_log("peer1", &entry(2, TX));
+
+    let stamp = |peer: &str, second: u32| format!("[{peer}] 2025-11-27T00:00:0{second}.000000Z");
+    let order = [("gw0", 1), ("peer1", 2), ("gw0", 3)];
+    let heads = order.map(|(peer, second)| format!("{}  INFO {TX}", stamp(peer, second)));
+    assert_eq!(messages(&f.trace()), heads);
+
+    let mut all = Vec::new();
+    for ((peer, second), head) in order.into_iter().zip(heads) {
+        let ts = stamp(peer, second);
+        all.extend([head, format!("{ts}     at src/node.rs:1"), format!("{ts} ")]);
+    }
+    assert_eq!(f.aggregate(&[]), all);
+}
+
+#[test]
+fn aggregate_filters_take_text_that_looks_like_an_option() {
+    let f = Fixture::new("agg-dash");
+    f.peer_log("gw0", "2025-11-27T00:00:01.000000Z  INFO -x a.b\n");
+    assert_eq!(f.aggregate(&["--grep", "-x"]).len(), 1);
+    assert_eq!(f.aggregate(&["--trace", "-x a.b"]).len(), 1);
+    assert_eq!(f.aggregate(&["--trace", "a.*b"]).len(), 0);
 }
 
 #[test]

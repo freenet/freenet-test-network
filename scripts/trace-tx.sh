@@ -55,7 +55,7 @@ else
         exit 1
     fi
     for container in $containers; do
-        peer_name=$(echo "$container" | sed 's/.*-\(gw-[0-9]*\|peer-[0-9]*\)$/\1/' | sed 's/-//')
+        peer_name=$(echo "$container" | sed -E 's/.*-(gw|peer)-([0-9]+)$/\1\2/')
         docker logs "$container" 2>&1 | matching_lines "$peer_name" >> "$tmpfile" ||
             echo "Warning: could not read the logs of $container" >&2
     done

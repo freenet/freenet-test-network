@@ -150,13 +150,13 @@ fi
 
 if [[ -n "$GREP_PATTERN" ]]; then
     filtered=$(mktemp "$workdir/XXXXXX")
-    grep -a -E "$GREP_PATTERN" "$result" > "$filtered" || true
+    grep -a -E -e "$GREP_PATTERN" "$result" > "$filtered" || true
     result="$filtered"
 fi
 
 if [[ -n "$TRACE_TX" ]]; then
     filtered=$(mktemp "$workdir/XXXXXX")
-    grep -a "$TRACE_TX" "$result" > "$filtered" || true
+    grep -aF -e "$TRACE_TX" "$result" > "$filtered" || true
     result="$filtered"
 fi
 
