@@ -441,8 +441,8 @@ impl NetworkBuilder {
         self
     }
 
-    /// Set the location for a specific peer (by index)
-    /// Index 0 is the first gateway, subsequent indices are regular peers
+    /// Set the location of one node, by combined index: the gateways come first
+    /// (`0..gateways`), then the regular peers.
     pub fn peer_location(mut self, index: usize, location: PeerLocation) -> Self {
         self.peer_locations.insert(index, location);
         self
