@@ -304,3 +304,31 @@ fn aggregate_keeps_lines_without_a_timestamp() {
         ["[gw0] 2025-11-27T00:00:01.000000Z thread 'main' panicked at src/main.rs:1:1:"]
     );
 }
+
+/// Two networks can be running at once, so a container cannot be matched to a log
+/// directory by name. The script must say what is missing and not ask Docker.
+#[test]
+fn aggregate_warns_about_a_peer_without_a_log_file() {
+    let f = Fixture::new("agg-no-log");
+    f.peer_log("gw0", "2025-11-27T00:00:01.000000Z  INFO a\n");
+    fs::create_dir_all(f.logs().join("peer1")).unwrap();
+    let called = f.root.join("docker-called");
+    f.fake_docker(&format!("touch '{}'", called.display()));
+
+    let logs = f.logs();
+    let logs = logs.to_str().unwrap();
+    let out = f.run("aggregate-logs.sh", &[logs]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8(out.stderr).unwrap(),
+        format!(
+            "Warning: peer1 is left out: {logs}/peer1/peer.log not found \
+             (for a running container, use docker logs)\n"
+        )
+    );
+    assert_eq!(
+        stdout_lines(out.stdout),
+        ["[gw0] 2025-11-27T00:00:01.000000Z  INFO a"]
+    );
+    assert!(!called.exists(), "the script asked Docker");
+}
