@@ -35,11 +35,14 @@ impl RunLock {
         match file.try_lock() {
             Ok(()) => fs::rename(&pending, &path)?,
             // Without an `owner.lock`, others fall back to the age limit.
-            Err(err) => tracing::warn!(
-                %err,
-                path = %pending.display(),
-                "Cannot lock the run directory; other runs will treat it as abandoned after an hour"
-            ),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    path = %pending.display(),
+                    "Cannot lock the run directory; other runs will treat it as abandoned after an hour"
+                );
+                let _ = fs::remove_file(&pending);
+            }
         }
         Ok(Self { path, _file: file })
     }
@@ -95,12 +98,20 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         assert_eq!(Owner::of_run_directory(&dir), Owner::Unknown);
 
-        let lock = RunLock::acquire(&dir).unwrap();
+        // The base directory may be configured as a relative path.
+        let up = "../".repeat(std::env::current_dir().unwrap().components().count());
+        let relative = Path::new(&up).join(dir.strip_prefix("/").unwrap());
+        let lock = RunLock::acquire(&relative).unwrap();
         assert!(lock.path().is_absolute());
         assert_eq!(Owner::of_lock_file(lock.path()), Owner::Running);
         assert_eq!(Owner::of_run_directory(&dir), Owner::Running);
 
         drop(lock);
+        assert_eq!(Owner::of_run_directory(&dir), Owner::Ended);
+
+        // Another process that is checking at the same moment does not look like an owner.
+        let checker = File::open(dir.join(LOCK_FILE)).unwrap();
+        checker.try_lock_shared().unwrap();
         assert_eq!(Owner::of_run_directory(&dir), Owner::Ended);
         fs::remove_dir_all(&dir).unwrap();
     }

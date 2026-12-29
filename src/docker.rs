@@ -35,7 +35,8 @@ pub struct DockerNatConfig {
     pub public_subnet: Ipv4Network,
     /// Base for private network subnets (each NAT gets one)
     pub private_subnet_base: Ipv4Addr,
-    /// Whether to remove containers on drop
+    /// Whether to remove containers on drop. If not, the next Docker NAT run on this host
+    /// removes them.
     pub cleanup_on_drop: bool,
     /// Prefix for container and network names
     pub name_prefix: String,
@@ -246,13 +247,14 @@ fn is_abandoned(labels: Option<&HashMap<String, String>>, created: Option<i64>, 
     owner.allows_removal(age)
 }
 
-/// Creation time in a network name of the form `freenet-nat-YYYYMMDD-HHMMSS-xxxxx`.
-fn network_created_at(name: &str) -> Option<i64> {
-    let mut parts = name.strip_prefix("freenet-nat-")?.split('-');
-    let date_time = format!("{}-{}", parts.next()?, parts.next()?);
-    chrono::NaiveDateTime::parse_from_str(&date_time, "%Y%m%d-%H%M%S")
+/// Prefix of the names of all containers and networks that are cleaned up.
+const NAME_PREFIX: &str = "freenet-nat-";
+
+/// Unix time of a creation date as Docker reports it for a network.
+fn unix_time(created: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(created)
         .ok()
-        .map(|created| created.and_utc().timestamp())
+        .map(|created| created.timestamp())
 }
 
 /// Whether Docker refused a network because its subnet is already in use.
@@ -262,22 +264,36 @@ fn is_subnet_conflict(error: &bollard::errors::Error) -> bool {
 
 /// The subnet to try first for the private network of a peer.
 fn default_private_subnet(base: Ipv4Addr, peer_index: usize) -> Ipv4Network {
-    let [a, b, _, _] = base.octets();
-    subnet_24(a, b.wrapping_add(peer_index as u8), 0)
+    let [a, b, c, _] = base.octets();
+    let index = peer_index as u8;
+    if a == 10 {
+        subnet_24(a, b.wrapping_add(index), 0)
+    } else {
+        // Outside 10.0.0.0/8, another second octet may be a public address.
+        subnet_24(a, b, c.wrapping_add(index))
+    }
 }
 
-/// Another private subnet, for when `taken` is in use. The first octet stays, since the
-/// NAT router finds its private interface by it. The second one changes only in
-/// 10.0.0.0/8, where every value is a private address.
+/// Another private subnet, for when `taken` is in use.
 fn other_private_subnet(taken: Ipv4Network) -> Ipv4Network {
     let [a, b, _, _] = taken.ip().octets();
     let mut rng = rand::thread_rng();
-    let b = if a == 10 { rng.gen() } else { b };
-    subnet_24(a, b, rng.gen_range(1..=254))
+    loop {
+        let b = if a == 10 { rng.gen() } else { b };
+        let other = subnet_24(a, b, rng.gen());
+        if other != taken {
+            return other;
+        }
+    }
 }
 
 fn subnet_24(a: u8, b: u8, c: u8) -> Ipv4Network {
     Ipv4Network::new(Ipv4Addr::new(a, b, c, 0), 24).expect("24 is a valid prefix length")
+}
+
+/// Shell command that prints the name of the interface with this address.
+fn interface_with(address: Ipv4Addr) -> String {
+    format!("ip -o addr show | grep -F ' {address}/' | awk '{{print $2}}'")
 }
 
 /// Address of a host in a /24 subnet.
@@ -570,7 +586,7 @@ impl DockerNatBackend {
         use bollard::network::ListNetworksOptions;
 
         let now = chrono::Utc::now().timestamp();
-        let filters = HashMap::from([("name".to_string(), vec!["freenet-nat-".to_string()])]);
+        let filters = HashMap::from([("name".to_string(), vec![NAME_PREFIX.to_string()])]);
 
         let options = ListContainersOptions {
             all: true,
@@ -580,7 +596,15 @@ impl DockerNatBackend {
         match docker.list_containers(Some(options)).await {
             Ok(containers) => {
                 for container in containers {
-                    if !is_abandoned(container.labels.as_ref(), container.created, now) {
+                    // The filter matches the prefix anywhere in the name.
+                    let named_by_us = container
+                        .names
+                        .iter()
+                        .flatten()
+                        .any(|name| name.trim_start_matches('/').starts_with(NAME_PREFIX));
+                    if !named_by_us
+                        || !is_abandoned(container.labels.as_ref(), container.created, now)
+                    {
                         continue;
                     }
                     let Some(id) = container.id else { continue };
@@ -613,9 +637,9 @@ impl DockerNatBackend {
                     let (Some(name), Some(id)) = (network.name, network.id) else {
                         continue;
                     };
-                    // The filter matches the prefix anywhere in the name.
-                    if !name.starts_with("freenet-nat-")
-                        || !is_abandoned(network.labels.as_ref(), network_created_at(&name), now)
+                    let created = network.created.as_deref().and_then(unix_time);
+                    if !name.starts_with(NAME_PREFIX)
+                        || !is_abandoned(network.labels.as_ref(), created, now)
                     {
                         continue;
                     }
@@ -690,7 +714,7 @@ impl DockerNatBackend {
 
         Err(Error::Other(anyhow::anyhow!(
             "Failed to create public network after {} attempts due to subnet conflicts. \
-             This may indicate stale Docker networks. Try running: \
+             This may indicate stale Docker networks. If no other test network is running, try: \
              docker network ls | grep freenet-nat | awk '{{print $1}}' | xargs -r docker network rm",
             MAX_SUBNET_RETRIES
         )))
@@ -787,10 +811,6 @@ impl DockerNatBackend {
 
         // Create router container with iptables NAT rules
         // Create without network first, then connect to both networks before starting
-        // Build patterns for matching the public and private networks
-        let public_octets = self.config.public_subnet.ip().octets();
-        let public_pattern = format!("172\\.{}\\.", public_octets[1]);
-        let private_pattern = format!(" {}\\.", private_subnet.ip().octets()[0]);
         // Calculate peer's private IP (matches what create_peer will use)
         let peer_private_ip = host_in(private_subnet, 2);
 
@@ -860,12 +880,10 @@ impl DockerNatBackend {
                 "-c".to_string(),
                 // Set up NAT (IP forwarding enabled via sysctl in host_config)
                 // Find interfaces dynamically by IP address since Docker doesn't guarantee interface order
-                // PUBLIC_IF: interface with 172.X.x.x (public network, X varies)
-                // PRIVATE_IF: interface with 10.x.x.x (private network)
                 format!(
                     "apk add --no-cache iptables iproute2 > /dev/null 2>&1 && \
-                     PUBLIC_IF=$(ip -o addr show | grep '{}' | awk '{{print $2}}') && \
-                     PRIVATE_IF=$(ip -o addr show | grep '{}' | awk '{{print $2}}') && \
+                     PUBLIC_IF=$({}) && \
+                     PRIVATE_IF=$({}) && \
                      PUBLIC_IP=$(ip -o addr show dev $PUBLIC_IF | awk '/inet / {{split($4,a,\"/\"); print a[1]}}') && \
                      echo \"Public interface: $PUBLIC_IF ($PUBLIC_IP), Private interface: $PRIVATE_IF\" && \
                      {}iptables -t nat -A POSTROUTING -o $PUBLIC_IF -j MASQUERADE && \
@@ -873,7 +891,9 @@ impl DockerNatBackend {
                      iptables -A FORWARD -i $PUBLIC_IF -o $PRIVATE_IF -j ACCEPT && \
                      echo 'NAT router ready' && \
                      tail -f /dev/null",
-                    public_pattern, private_pattern, dnat_rules
+                    interface_with(router_public_ip),
+                    interface_with(router_private_ip),
+                    dnat_rules
                 ),
             ]),
             host_config: Some(HostConfig {
@@ -1776,7 +1796,7 @@ WORKDIR /app
     /// This is used after starting a container to discover which host port Docker
     /// auto-allocated when we specified `host_port: None` in the port binding.
     /// This approach avoids TOCTOU race conditions that can occur when pre-allocating
-    /// ports with `get_free_port()` and then trying to bind them in Docker.
+    /// ports on the host and then trying to bind them in Docker.
     async fn get_container_host_port(
         &self,
         container_id: &str,
@@ -2057,37 +2077,64 @@ mod shared_host_tests {
     }
 
     #[test]
-    fn network_creation_time_comes_from_its_name() {
-        assert_eq!(
-            network_created_at("freenet-nat-20270115-080000-123-nat-1"),
-            Some(NOW)
-        );
-        assert_eq!(network_created_at("freenet-nat-custom"), None);
-        assert_eq!(network_created_at("other-20270115-080000-1"), None);
+    fn network_creation_time_is_understood() {
+        assert_eq!(unix_time("2027-01-15T02:00:00.123456789-06:00"), Some(NOW));
+        assert_eq!(unix_time(""), None);
     }
 
     #[test]
     fn private_subnets_stay_in_private_ranges() {
-        let first = default_private_subnet(Ipv4Addr::new(10, 250, 0, 0), 7);
-        assert_eq!(first.to_string(), "10.1.0.0/24");
-        assert_eq!(host_in(first, 254), Ipv4Addr::new(10, 1, 0, 254));
-        for _ in 0..1000 {
-            let other = other_private_subnet(first);
-            assert_ne!(other, first);
+        let ten = default_private_subnet(Ipv4Addr::new(10, 250, 0, 0), 7);
+        assert_eq!(ten.to_string(), "10.1.0.0/24");
+        assert_eq!(host_in(ten, 254), Ipv4Addr::new(10, 1, 0, 254));
+        let home = default_private_subnet(Ipv4Addr::new(192, 168, 0, 0), 7);
+        assert_eq!(home.to_string(), "192.168.7.0/24");
+        for _ in 0..2000 {
+            let other = other_private_subnet(ten);
             assert_eq!((other.ip().octets()[0], other.prefix()), (10, 24));
-            let home = other_private_subnet(subnet_24(192, 168, 0));
-            assert_eq!(home.ip().octets()[..2], [192, 168]);
+            let other = other_private_subnet(home);
+            assert_ne!(other, home);
+            assert_eq!(other.ip().octets()[..2], [192, 168]);
         }
     }
 
-    async fn network_exists(docker: &Docker, id: &str) -> bool {
-        docker.inspect_network::<String>(id, None).await.is_ok()
+    /// How many containers and networks carry the label of this lock file.
+    async fn count_labelled(docker: &Docker, lock_path: &Path) -> (usize, usize) {
+        let label = format!("{OWNER_LOCK_LABEL}={}", lock_path.display());
+        let filters = HashMap::from([("label".to_string(), vec![label])]);
+        let containers = docker
+            .list_containers(Some(bollard::container::ListContainersOptions {
+                all: true,
+                filters: filters.clone(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let networks = docker
+            .list_networks(Some(bollard::network::ListNetworksOptions { filters }))
+            .await
+            .unwrap();
+        (containers.len(), networks.len())
+    }
+
+    /// Start a peer that runs a script instead of freenet, and return its address.
+    async fn start_fake_peer(backend: &mut DockerNatBackend, dir: &Path) -> DockerPeerInfo {
+        let file = dir.join("fake-freenet");
+        std::fs::write(&file, "#!/bin/sh\nexec sleep 600\n").unwrap();
+        let (info, process) = backend
+            .create_peer(3, &file, &file, &file, &file, None, 9000, 31337, dir)
+            .await
+            .unwrap();
+        // Dropping the process would stop the container.
+        std::mem::forget(process);
+        info
     }
 
     /// Run with `cargo test --lib -- --ignored`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs Docker"]
-    async fn private_network_moves_off_a_subnet_in_use() {
+    async fn peer_works_on_another_subnet_when_the_first_is_in_use() {
+        let dir = RunDir::new("subnet");
         let first_config = DockerNatConfig::default();
         let second_config = DockerNatConfig {
             name_prefix: format!("{}-second", first_config.name_prefix),
@@ -2095,52 +2142,52 @@ mod shared_host_tests {
         };
         let mut first = DockerNatBackend::new(first_config).await.unwrap();
         let mut second = DockerNatBackend::new(second_config).await.unwrap();
-        let name = |b: &DockerNatBackend| format!("{}-nat-3", b.config.name_prefix);
+        let name = format!("{}-nat-3", first.config.name_prefix);
+        let (_, taken) = first.create_private_network(&name, 3).await.unwrap();
 
-        let (_, taken) = first
-            .create_private_network(&name(&first), 3)
-            .await
-            .unwrap();
-        let (_, subnet) = second
-            .create_private_network(&name(&second), 3)
-            .await
-            .unwrap();
+        second.create_public_network().await.unwrap();
+        let peer = start_fake_peer(&mut second, &dir.0).await;
 
+        let subnet = second.private_subnets[&3];
         assert_ne!(subnet, taken);
-        assert_eq!(second.private_subnets[&3], subnet);
+        assert_eq!(peer.private_ip, host_in(subnet, 2));
+        let routes = second.dump_peer_routes().await.unwrap();
+        let route = format!("via {}", host_in(subnet, 254));
+        assert!(routes[&3].contains(&route), "{route} not in {routes:?}");
+        let router = second.dump_iptables_counters().await.unwrap();
+        assert!(router[&3].contains("SNAT"), "{router:?}");
     }
 
     /// Run with `cargo test --lib -- --ignored`.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs Docker"]
-    async fn starting_a_run_removes_only_networks_of_ended_runs() {
+    async fn starting_a_run_removes_only_what_ended_runs_left() {
         let dir = RunDir::new("docker-cleanup");
         let lock = RunLock::acquire(&dir.0).unwrap();
-        // Named as if made an hour and a half ago, so that age alone would remove it.
-        let created = chrono::Utc::now() - chrono::Duration::minutes(90);
-        let config = DockerNatConfig {
-            name_prefix: format!(
-                "freenet-nat-{}-{}",
-                created.format("%Y%m%d-%H%M%S"),
-                std::process::id()
-            ),
-            ..Default::default()
-        };
-        let mut run = DockerNatBackend::new_for_run(config, lock.path())
+        let path = lock.path().to_path_buf();
+        let mut run = DockerNatBackend::new_for_run(DockerNatConfig::default(), &path)
             .await
             .unwrap();
-        let name = format!("{}-nat-0", run.config.name_prefix);
-        let (id, _) = run.create_private_network(&name, 0).await.unwrap();
+        run.create_public_network().await.unwrap();
+        start_fake_peer(&mut run, &dir.0).await;
+        let file = dir.0.join("fake-freenet");
+        let (_, gateway) = run
+            .create_gateway(0, &file, &file, &file, 9000, 31337, &dir.0)
+            .await
+            .unwrap();
+        std::mem::forget(gateway);
+        // Gateway, router and peer; public and private network.
+        assert_eq!(count_labelled(&run.docker, &path).await, (3, 2));
 
-        let other = DockerNatBackend::new(DockerNatConfig::default())
+        DockerNatBackend::new(DockerNatConfig::default())
             .await
             .unwrap();
-        assert!(network_exists(&other.docker, &id).await);
+        assert_eq!(count_labelled(&run.docker, &path).await, (3, 2));
 
         drop(lock);
-        let other = DockerNatBackend::new(DockerNatConfig::default())
+        DockerNatBackend::new(DockerNatConfig::default())
             .await
             .unwrap();
-        assert!(!network_exists(&other.docker, &id).await);
+        assert_eq!(count_labelled(&run.docker, &path).await, (0, 0));
     }
 }

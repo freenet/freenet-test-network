@@ -2,7 +2,7 @@ use crate::{
     binary::FreenetBinary,
     docker::{ContainerOptions, DockerNatBackend, DockerNatConfig},
     network::TestNetwork,
-    peer::{get_free_port, TestPeer},
+    peer::{free_tcp_port, free_udp_port, TestPeer},
     process::{self, PeerProcess},
     remote::{PeerLocation, RemoteMachine},
     run_lock::{Owner, RunLock},
@@ -660,7 +660,7 @@ impl NetworkBuilder {
         // For local peers, allocate ports locally
         // For remote peers, use port 0 (let remote OS allocate)
         let (ws_port, network_port) = match &location {
-            PeerLocation::Local => (get_free_port()?, get_free_port()?),
+            PeerLocation::Local => (free_tcp_port()?, free_udp_port(&network_address)?),
             PeerLocation::Remote(_) => (0, 0), // Will be allocated on remote
         };
 
@@ -865,7 +865,6 @@ impl NetworkBuilder {
 
         let base_dir = resolve_base_dir();
         fs::create_dir_all(&base_dir)?;
-        cleanup_old_runs(&base_dir, 5)?;
         let run_root = create_run_directory(&base_dir)?;
         // Held until the network is gone, so that other runs leave this one alone.
         let run_lock = RunLock::acquire(&run_root)?;
@@ -879,6 +878,10 @@ impl NetworkBuilder {
                 run_status.mark("failure", Some(&format!("Docker init failed: {}", e)));
                 e
             })?;
+
+        // Only after the backend has removed what ended runs left in Docker: it needs the
+        // lock files in their directories to see that they ended. Keeps this run and five more.
+        cleanup_old_runs(&base_dir, 6)?;
 
         // Create public network
         docker_backend.create_public_network().await.map_err(|e| {
@@ -1519,9 +1522,9 @@ mod tests {
     #[test]
     fn cleanup_keeps_old_runs_that_are_still_going() {
         let tmp = TempDir::new("cleanup");
-        // Oldest first: run 0 is going, run 1 has ended, run 2 is a recent run whose
-        // owner cannot be checked, run 3 an old one. The newest five stay in any case.
-        let hours_old = [9, 8, 0, 7, 0, 0, 0, 0, 0];
+        // Run 0 is going, run 1 has just ended, run 2 is a recent run whose owner cannot
+        // be checked, run 3 an old one. The newest five stay in any case.
+        let hours_old = [9, 0, 0, 7, 0, 0, 0, 0, 0];
         let runs: Vec<PathBuf> = (0..hours_old.len())
             .map(|i| tmp.0.join(format!("run{i}")))
             .collect();
