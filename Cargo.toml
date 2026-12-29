@@ -1,7 +1,8 @@
 [package]
 name = "freenet-test-network"
-version = "0.1.25"
+version = "0.1.26"
 edition = "2021"
+rust-version = "1.89" # std::fs::File::try_lock
 license = "LGPL-3.0-only"
 description = "Reliable test network infrastructure for Freenet"
 repository = "https://github.com/freenet/freenet-test-network"

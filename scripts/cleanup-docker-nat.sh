@@ -4,7 +4,8 @@
 #
 # This script removes all Docker containers and networks created by the
 # freenet-test-network Docker NAT backend. Use this if automatic cleanup
-# fails or if you need to force cleanup of stale resources.
+# fails or if you need to force cleanup of stale resources. It also removes
+# those of test networks that are still running on this host.
 #
 
 set -euo pipefail

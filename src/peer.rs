@@ -1,5 +1,5 @@
 use crate::{process::PeerProcess, remote::PeerLocation, Result};
-use std::net::UdpSocket;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 
 /// Represents a single peer in the test network
@@ -79,9 +79,12 @@ impl TestPeer {
     }
 }
 
-/// Get a free port by binding to port 0 and letting the OS assign one
-pub(crate) fn get_free_port() -> Result<u16> {
-    // Use UDP to mirror the freenet transport listener and avoid conflicts with UDP-only bindings.
-    let socket = UdpSocket::bind("127.0.0.1:0")?;
-    Ok(socket.local_addr()?.port())
+/// A free port for the WebSocket API, which clients reach over TCP on 127.0.0.1.
+pub(crate) fn free_tcp_port() -> Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// A free port for the transport, which listens on UDP at the peer's own `address`.
+pub(crate) fn free_udp_port(address: &str) -> Result<u16> {
+    Ok(UdpSocket::bind((address, 0))?.local_addr()?.port())
 }

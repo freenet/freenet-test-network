@@ -11,6 +11,7 @@ mod network;
 mod peer;
 mod process;
 mod remote;
+mod run_lock;
 
 pub use binary::{BuildProfile, FreenetBinary};
 pub use builder::{Backend, NetworkBuilder};

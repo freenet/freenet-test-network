@@ -1,4 +1,4 @@
-use crate::{docker::DockerNatBackend, peer::TestPeer, Error, Result};
+use crate::{docker::DockerNatBackend, peer::TestPeer, run_lock::RunLock, Error, Result};
 use chrono::Utc;
 use freenet_stdlib::{
     client_api::{
@@ -53,6 +53,9 @@ pub struct TestNetwork {
     pub(crate) run_root: PathBuf,
     /// Docker backend for NAT simulation (if used)
     pub(crate) docker_backend: Option<DockerNatBackend>,
+    /// Marks this run as going. Must stay the last field: fields drop in order, and the
+    /// peers and Docker resources have to be gone before the run counts as ended.
+    _run_lock: RunLock,
 }
 
 impl TestNetwork {
@@ -742,6 +745,7 @@ impl TestNetwork {
         peers: Vec<TestPeer>,
         min_connectivity: f64,
         run_root: PathBuf,
+        run_lock: RunLock,
     ) -> Self {
         Self {
             gateways,
@@ -749,6 +753,7 @@ impl TestNetwork {
             min_connectivity,
             run_root,
             docker_backend: None,
+            _run_lock: run_lock,
         }
     }
 
@@ -758,6 +763,7 @@ impl TestNetwork {
         min_connectivity: f64,
         run_root: PathBuf,
         docker_backend: Option<DockerNatBackend>,
+        run_lock: RunLock,
     ) -> Self {
         Self {
             gateways,
@@ -765,6 +771,7 @@ impl TestNetwork {
             min_connectivity,
             run_root,
             docker_backend,
+            _run_lock: run_lock,
         }
     }
 
@@ -1821,7 +1828,54 @@ fn render_ring_template(data_json: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{compute_ring_metrics, RingPeerSnapshot};
+    use super::*;
+    use crate::run_lock::Owner;
+
+    /// Stands in for a node, and checks when it is dropped that the run still counts as going.
+    struct OwnedProcess(PathBuf);
+
+    impl crate::process::PeerProcess for OwnedProcess {
+        fn is_running(&self) -> bool {
+            true
+        }
+        fn kill(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn log_path(&self) -> PathBuf {
+            self.0.join("peer.log")
+        }
+        fn read_logs(&self) -> Result<Vec<crate::logs::LogEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    impl Drop for OwnedProcess {
+        fn drop(&mut self) {
+            assert_eq!(Owner::of_run_directory(&self.0), Owner::Running);
+        }
+    }
+
+    #[test]
+    fn run_counts_as_going_until_its_peers_are_gone() {
+        let dir = std::env::temp_dir().join(format!("ftn-drop-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let peer = TestPeer {
+            id: "gw0".to_string(),
+            is_gateway: true,
+            ws_port: 0,
+            network_port: 0,
+            network_address: "127.0.0.1".to_string(),
+            data_dir: dir.clone(),
+            process: Box::new(OwnedProcess(dir.clone())),
+            public_key_path: None,
+            location: crate::remote::PeerLocation::Local,
+        };
+        let lock = RunLock::acquire(&dir).unwrap();
+        let network = TestNetwork::new(vec![peer], Vec::new(), 1.0, dir.clone(), lock);
+        drop(network);
+        assert_eq!(Owner::of_run_directory(&dir), Owner::Ended);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn ring_metrics_basic() {
