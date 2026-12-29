@@ -98,15 +98,25 @@ async fn main() -> anyhow::Result<()> {
 The Docker NAT backend automatically cleans up resources:
 
 1. **On normal exit**: Containers and networks are removed via Drop trait
-2. **On ctrl-c**: Signal handler ensures graceful cleanup
+2. **On ctrl-c**: Only if your program handles the signal and drops the network, as
+   `examples/docker_nat.rs` does; otherwise the next run removes them
 3. **On panic**: Drop trait still executes, cleaning up resources
-4. **Stale resources**: Automatically removed at startup (older than 5 minutes)
+4. **Stale resources**: Each run first removes what earlier runs left behind
+
+Several test networks can run at once on one host. Each run holds a lock on
+`owner.lock` in its run directory, and its containers and networks carry a label
+with the path of that file, so other runs leave them alone until the run has ended,
+even if it was killed. If the lock cannot be checked (resources made by version
+0.1.25 or older, or a run directory that is gone), they are removed after an hour.
+Version 0.1.25 and older do not check the lock: they remove everything older than
+10 seconds, so do not run them beside another test network.
 
 Resource names include timestamps (e.g., `freenet-nat-20251126-211500-13135`) for easy identification.
 
 ### Manual Cleanup
 
-If resources are somehow left behind, you can manually clean them:
+If resources are somehow left behind, you can manually clean them. These commands also
+remove those of test networks that are still running:
 
 ```bash
 # List freenet-nat resources

@@ -1,4 +1,4 @@
-use crate::{docker::DockerNatBackend, peer::TestPeer, Error, Result};
+use crate::{docker::DockerNatBackend, peer::TestPeer, run_lock::RunLock, Error, Result};
 use chrono::Utc;
 use freenet_stdlib::{
     client_api::{
@@ -53,6 +53,9 @@ pub struct TestNetwork {
     pub(crate) run_root: PathBuf,
     /// Docker backend for NAT simulation (if used)
     pub(crate) docker_backend: Option<DockerNatBackend>,
+    /// Marks this run as going. Must stay the last field: fields drop in order, and the
+    /// peers and Docker resources have to be gone before the run counts as ended.
+    _run_lock: RunLock,
 }
 
 impl TestNetwork {
@@ -742,6 +745,7 @@ impl TestNetwork {
         peers: Vec<TestPeer>,
         min_connectivity: f64,
         run_root: PathBuf,
+        run_lock: RunLock,
     ) -> Self {
         Self {
             gateways,
@@ -749,6 +753,7 @@ impl TestNetwork {
             min_connectivity,
             run_root,
             docker_backend: None,
+            _run_lock: run_lock,
         }
     }
 
@@ -758,6 +763,7 @@ impl TestNetwork {
         min_connectivity: f64,
         run_root: PathBuf,
         docker_backend: Option<DockerNatBackend>,
+        run_lock: RunLock,
     ) -> Self {
         Self {
             gateways,
@@ -765,6 +771,7 @@ impl TestNetwork {
             min_connectivity,
             run_root,
             docker_backend,
+            _run_lock: run_lock,
         }
     }
 

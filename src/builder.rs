@@ -5,11 +5,13 @@ use crate::{
     peer::{get_free_port, TestPeer},
     process::{self, PeerProcess},
     remote::{PeerLocation, RemoteMachine},
+    run_lock::{Owner, RunLock},
     Error, Result,
 };
 use chrono::Utc;
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -499,6 +501,8 @@ impl NetworkBuilder {
         fs::create_dir_all(&base_dir)?;
         cleanup_old_runs(&base_dir, 5)?;
         let run_root = create_run_directory(&base_dir)?;
+        // Held until the network is gone, so that other runs leave this one alone.
+        let run_lock = RunLock::acquire(&run_root)?;
 
         let mut run_status = RunStatusGuard::new(&run_root);
 
@@ -554,7 +558,13 @@ impl NetworkBuilder {
             }
         }
 
-        let network = TestNetwork::new(gateways, peers, self.min_connectivity, run_root.clone());
+        let network = TestNetwork::new(
+            gateways,
+            peers,
+            self.min_connectivity,
+            run_root.clone(),
+            run_lock,
+        );
 
         // Wait for network to be ready
         match network
@@ -857,14 +867,18 @@ impl NetworkBuilder {
         fs::create_dir_all(&base_dir)?;
         cleanup_old_runs(&base_dir, 5)?;
         let run_root = create_run_directory(&base_dir)?;
+        // Held until the network is gone, so that other runs leave this one alone.
+        let run_lock = RunLock::acquire(&run_root)?;
 
         let mut run_status = RunStatusGuard::new(&run_root);
 
         // Initialize Docker backend
-        let mut docker_backend = DockerNatBackend::new(config).await.map_err(|e| {
-            run_status.mark("failure", Some(&format!("Docker init failed: {}", e)));
-            e
-        })?;
+        let mut docker_backend = DockerNatBackend::new_for_run(config, run_lock.path())
+            .await
+            .map_err(|e| {
+                run_status.mark("failure", Some(&format!("Docker init failed: {}", e)));
+                e
+            })?;
 
         // Create public network
         docker_backend.create_public_network().await.map_err(|e| {
@@ -1005,6 +1019,7 @@ impl NetworkBuilder {
             self.min_connectivity,
             run_root.clone(),
             Some(docker_backend),
+            run_lock,
         );
 
         // Wait for network to be ready
@@ -1053,6 +1068,7 @@ fn resolve_base_dir() -> PathBuf {
     }
 }
 
+/// Remove the oldest run directories beyond `max_runs`, except those still in use.
 fn cleanup_old_runs(base_dir: &Path, max_runs: usize) -> Result<()> {
     let mut runs: Vec<(PathBuf, SystemTime)> = fs::read_dir(base_dir)?
         .filter_map(|entry| {
@@ -1073,7 +1089,10 @@ fn cleanup_old_runs(base_dir: &Path, max_runs: usize) -> Result<()> {
 
     runs.sort_by_key(|(_, modified)| *modified);
     let remove_count = runs.len() - max_runs;
-    for (path, _) in runs.into_iter().take(remove_count) {
+    for (path, modified) in runs.into_iter().take(remove_count) {
+        if !Owner::of_run_directory(&path).allows_removal(modified.elapsed().ok()) {
+            continue;
+        }
         if let Err(err) = fs::remove_dir_all(&path) {
             tracing::warn!(
                 ?err,
@@ -1086,6 +1105,7 @@ fn cleanup_old_runs(base_dir: &Path, max_runs: usize) -> Result<()> {
     Ok(())
 }
 
+/// Create a run directory that no other run has, not even one started at the same moment.
 fn create_run_directory(base_dir: &Path) -> Result<PathBuf> {
     let timestamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
     for attempt in 0..100 {
@@ -1094,9 +1114,11 @@ fn create_run_directory(base_dir: &Path) -> Result<PathBuf> {
         } else {
             base_dir.join(format!("{}-{}", &timestamp, attempt))
         };
-        if !candidate.exists() {
-            fs::create_dir_all(&candidate)?;
-            return Ok(candidate);
+        // `create_dir` fails if the directory exists, so only one run can claim a name.
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err.into()),
         }
     }
 
@@ -1472,5 +1494,57 @@ mod tests {
             .await;
         let err = res.err().expect("must fail").to_string();
         assert!(err.contains("Docker NAT"), "{err}");
+    }
+
+    #[test]
+    fn run_directories_claimed_at_once_are_distinct() {
+        const CLAIMS: usize = 32;
+        let tmp = TempDir::new("claim");
+        let barrier = std::sync::Barrier::new(CLAIMS);
+        let dirs: std::collections::HashSet<PathBuf> = std::thread::scope(|scope| {
+            let claims: Vec<_> = (0..CLAIMS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        create_run_directory(&tmp.0).unwrap()
+                    })
+                })
+                .collect();
+            claims.into_iter().map(|c| c.join().unwrap()).collect()
+        });
+        assert_eq!(dirs.len(), CLAIMS);
+        assert!(dirs.iter().all(|dir| dir.is_dir()));
+    }
+
+    #[test]
+    fn cleanup_keeps_old_runs_that_are_still_going() {
+        let tmp = TempDir::new("cleanup");
+        // Oldest first: run 0 is going, run 1 has ended, run 2 is a recent run whose
+        // owner cannot be checked, run 3 an old one. The newest five stay in any case.
+        let hours_old = [9, 8, 0, 7, 0, 0, 0, 0, 0];
+        let runs: Vec<PathBuf> = (0..hours_old.len())
+            .map(|i| tmp.0.join(format!("run{i}")))
+            .collect();
+        let mut locks = Vec::new();
+        for (i, run) in runs.iter().enumerate() {
+            fs::create_dir(run).unwrap();
+            if i < 2 {
+                locks.push(RunLock::acquire(run).unwrap());
+            }
+        }
+        drop(locks.pop());
+        let now = SystemTime::now();
+        for (i, run) in runs.iter().enumerate() {
+            let minutes = hours_old[i] * 60 + (runs.len() - i) as u64;
+            fs::File::open(run)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(minutes * 60))
+                .unwrap();
+        }
+
+        cleanup_old_runs(&tmp.0, 5).unwrap();
+
+        let kept: Vec<usize> = (0..runs.len()).filter(|&i| runs[i].exists()).collect();
+        assert_eq!(kept, [0, 2, 4, 5, 6, 7, 8]);
     }
 }
