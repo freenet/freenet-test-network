@@ -265,7 +265,8 @@ let network = TestNetwork::builder()
     .peers(3)
     .peer_location(1, PeerLocation::Remote(remote1))
     .peer_location(2, PeerLocation::Remote(remote2))
-    // peer 0 and gateway remain local
+    // The index counts gateways first: 0 is the gateway, 1..=3 are peers 0..=2.
+    // So peers 0 and 1 are remote; the gateway and peer 2 stay local.
     .build()
     .await?;
 ```
