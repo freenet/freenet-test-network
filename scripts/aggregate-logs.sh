@@ -111,6 +111,10 @@ collect_logs() {
             # Containers are not a substitute: their names do not say which log
             # directory they belong to, and several networks can be running.
             if [[ ! -f "$log_file" ]]; then
+                # The log of a remote peer is downloaded to <id>-cache instead
+                if [[ -d "${peer_dir%/}-cache" ]]; then
+                    continue
+                fi
                 echo "Warning: $peer_name is left out: $log_file not found (for a running container, use docker logs)" >&2
                 continue
             fi

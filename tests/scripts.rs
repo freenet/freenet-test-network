@@ -332,3 +332,19 @@ fn aggregate_warns_about_a_peer_without_a_log_file() {
     );
     assert!(!called.exists(), "the script asked Docker");
 }
+
+/// A remote peer has two directories: `<id>`, which never gets a log, and
+/// `<id>-cache`, where its log is downloaded.
+#[test]
+fn aggregate_does_not_warn_about_a_remote_peer_with_a_downloaded_log() {
+    let f = Fixture::new("agg-remote");
+    fs::create_dir_all(f.logs().join("gw0")).unwrap();
+    f.peer_log("gw0-cache", "2025-11-27T00:00:01.000000Z  INFO a\n");
+    let out = f.run("aggregate-logs.sh", &[f.logs().to_str().unwrap()]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), "");
+    assert_eq!(
+        stdout_lines(out.stdout),
+        ["[gw0-cache] 2025-11-27T00:00:01.000000Z  INFO a"]
+    );
+}
