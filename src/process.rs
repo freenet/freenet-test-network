@@ -3,11 +3,32 @@
 use crate::{logs::LogEntry, remote::RemoteMachine, Error, Result};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+
+/// Whether a peer process is still there
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProcessState {
+    Running,
+    /// It has ended; the text says how, as far as that is known.
+    Exited(String),
+    /// It may or may not have ended; the text says why that is not known.
+    Unknown(String),
+}
+
+impl std::fmt::Display for ProcessState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Running => write!(f, "running"),
+            Self::Exited(how) => write!(f, "exited ({how})"),
+            Self::Unknown(why) => write!(f, "state unknown ({why})"),
+        }
+    }
+}
 
 /// Trait for managing a peer process (local or remote)
 pub(crate) trait PeerProcess {
-    /// Check if the process is still running
-    fn is_running(&self) -> bool;
+    /// Check if the process is still running, and if not, how it ended
+    fn state(&self) -> ProcessState;
 
     /// Kill the process
     fn kill(&mut self) -> Result<()>;
@@ -21,27 +42,25 @@ pub(crate) trait PeerProcess {
 
 /// A peer process running locally
 pub(crate) struct LocalProcess {
-    pub(crate) process: Option<Child>,
-    pub(crate) data_dir: PathBuf,
+    /// In a mutex because asking a child whether it has ended takes `&mut Child`.
+    process: Mutex<Child>,
+    data_dir: PathBuf,
 }
 
 impl PeerProcess for LocalProcess {
-    fn is_running(&self) -> bool {
-        if let Some(process) = &self.process {
-            let pid = process.id();
-            let mut system = sysinfo::System::new();
-            system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-            system.process(sysinfo::Pid::from_u32(pid as u32)).is_some()
-        } else {
-            false
+    fn state(&self) -> ProcessState {
+        match self.process.lock().unwrap().try_wait() {
+            Ok(None) => ProcessState::Running,
+            Ok(Some(status)) => ProcessState::Exited(status.to_string()),
+            Err(err) => ProcessState::Unknown(err.to_string()),
         }
     }
 
     fn kill(&mut self) -> Result<()> {
-        if let Some(mut process) = self.process.take() {
-            process.kill()?;
-            process.wait()?;
-        }
+        // Both calls also succeed if the process has already ended.
+        let process = self.process.get_mut().unwrap();
+        process.kill()?;
+        process.wait()?;
         Ok(())
     }
 
@@ -56,10 +75,7 @@ impl PeerProcess for LocalProcess {
 
 impl Drop for LocalProcess {
     fn drop(&mut self) {
-        if let Some(mut process) = self.process.take() {
-            let _ = process.kill();
-            let _ = process.wait();
-        }
+        let _ = self.kill();
     }
 }
 
@@ -72,13 +88,16 @@ pub(crate) struct SshProcess {
 }
 
 impl PeerProcess for SshProcess {
-    fn is_running(&self) -> bool {
-        if let Some(pid) = self.remote_pid {
-            // Check if process is running on remote machine
-            let cmd = format!("kill -0 {}", pid);
-            self.remote.exec(&cmd).is_ok()
-        } else {
-            false
+    fn state(&self) -> ProcessState {
+        let Some(pid) = self.remote_pid else {
+            return ProcessState::Exited("killed by the test network".to_string());
+        };
+        // The command itself always succeeds, so an error means that SSH failed.
+        let cmd = format!("if kill -0 {pid} 2>/dev/null; then echo running; else echo exited; fi");
+        match self.remote.exec(&cmd) {
+            Ok(output) if output == "running" => ProcessState::Running,
+            Ok(_) => ProcessState::Exited("exit status not known".to_string()),
+            Err(err) => ProcessState::Unknown(err.to_string()),
         }
     }
 
@@ -159,7 +178,7 @@ pub(crate) fn spawn_local_peer(
         .map_err(|e| Error::PeerStartupFailed(format!("Failed to spawn local process: {}", e)))?;
 
     Ok(LocalProcess {
-        process: Some(process),
+        process: Mutex::new(process),
         data_dir: data_dir.to_path_buf(),
     })
 }

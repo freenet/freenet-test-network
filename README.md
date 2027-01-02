@@ -43,8 +43,12 @@ async fn my_test() -> anyhow::Result<()> {
 
 When a network fails to reach the desired connectivity threshold the builder now:
 
-- Prints the most recent log entries across **all peers in chronological order**
+- Prints for each node whether it is still running or how it exited
+- Prints the first and last log entries of every node, merged **in chronological order**
 - Can optionally preserve each peer's data directory (including `peer.log`, configs, and keys) for later inspection
+
+If so many local or Docker nodes have exited that the threshold is out of reach, the builder
+does not wait for the timeout: it fails at once, and the error shows the end of their logs.
 
 Enable preservation with:
 
@@ -57,7 +61,7 @@ let network = TestNetwork::builder()
     .await?;
 ```
 
-If startup fails, the preserved artifacts are placed under `/tmp/freenet-test-network-<timestamp>/`.
+If startup fails, the preserved artifacts are placed under `/tmp/freenet-test-networks/<timestamp>/`.
 
 ## Docker NAT Simulation
 

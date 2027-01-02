@@ -1,4 +1,8 @@
-use crate::{process::PeerProcess, remote::PeerLocation, Result};
+use crate::{
+    process::{PeerProcess, ProcessState},
+    remote::PeerLocation,
+    Result,
+};
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 
@@ -65,7 +69,7 @@ impl TestPeer {
 
     /// Check if the peer process is still running
     pub fn is_running(&self) -> bool {
-        self.process.is_running()
+        self.process.state() == ProcessState::Running
     }
 
     /// Kill the peer process

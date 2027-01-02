@@ -4,7 +4,12 @@
 //! behind simulated NAT routers, allowing detection of bugs that only manifest
 //! when peers are on different networks.
 
-use crate::{logs::LogEntry, process::PeerProcess, run_lock::Owner, Error, Result};
+use crate::{
+    logs::LogEntry,
+    process::{PeerProcess, ProcessState},
+    run_lock::Owner,
+    Error, Result,
+};
 use bollard::{
     container::{
         Config, CreateContainerOptions, LogOutput, LogsOptions, RemoveContainerOptions,
@@ -13,7 +18,7 @@ use bollard::{
     exec::{CreateExecOptions, StartExecResults},
     image::BuildImageOptions,
     network::CreateNetworkOptions,
-    secret::{ContainerStateStatusEnum, HostConfig, Ipam, IpamConfig, PortBinding},
+    secret::{ContainerState, ContainerStateStatusEnum, HostConfig, Ipam, IpamConfig, PortBinding},
     Docker,
 };
 use futures::StreamExt;
@@ -451,8 +456,20 @@ pub struct DockerProcess {
     local_log_cache: PathBuf,
 }
 
+/// The state of the node that is the main process of a container in this state.
+fn process_state(container: ContainerState) -> ProcessState {
+    use ContainerStateStatusEnum::{DEAD, EXITED, RUNNING};
+    match (container.status, container.exit_code) {
+        (Some(RUNNING), _) => ProcessState::Running,
+        (Some(EXITED | DEAD), Some(code)) => ProcessState::Exited(format!("exit status: {code}")),
+        (Some(EXITED | DEAD), None) => ProcessState::Exited("exit status not known".to_string()),
+        (Some(other), _) => ProcessState::Unknown(format!("container is {other}")),
+        (None, _) => ProcessState::Unknown("Docker did not say".to_string()),
+    }
+}
+
 impl PeerProcess for DockerProcess {
-    fn is_running(&self) -> bool {
+    fn state(&self) -> ProcessState {
         // Use blocking runtime to check container status
         let docker = self.docker.clone();
         let id = self.container_id.clone();
@@ -460,12 +477,8 @@ impl PeerProcess for DockerProcess {
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async {
                 match docker.inspect_container(&id, None).await {
-                    Ok(info) => info
-                        .state
-                        .and_then(|s| s.status)
-                        .map(|s| s == ContainerStateStatusEnum::RUNNING)
-                        .unwrap_or(false),
-                    Err(_) => false,
+                    Ok(info) => process_state(info.state.unwrap_or_default()),
+                    Err(err) => ProcessState::Unknown(err.to_string()),
                 }
             })
         })
@@ -2098,6 +2111,29 @@ mod shared_host_tests {
         }
     }
 
+    #[test]
+    fn only_an_ended_container_counts_as_exited() {
+        let state = |status, exit_code| {
+            process_state(ContainerState {
+                status,
+                exit_code,
+                ..Default::default()
+            })
+        };
+        // Docker reports exit code 0 for a container that has not ended.
+        assert_eq!(
+            state(Some(ContainerStateStatusEnum::RUNNING), Some(0)),
+            ProcessState::Running
+        );
+        assert_eq!(
+            state(Some(ContainerStateStatusEnum::EXITED), Some(42)),
+            ProcessState::Exited("exit status: 42".to_string())
+        );
+        for status in [Some(ContainerStateStatusEnum::PAUSED), None] {
+            assert!(matches!(state(status, Some(0)), ProcessState::Unknown(_)));
+        }
+    }
+
     /// How many containers and networks carry the label of this lock file.
     async fn count_labelled(docker: &Docker, lock_path: &Path) -> (usize, usize) {
         let label = format!("{OWNER_LOCK_LABEL}={}", lock_path.display());
@@ -2171,10 +2207,15 @@ mod shared_host_tests {
         run.create_public_network().await.unwrap();
         start_fake_peer(&mut run, &dir.0).await;
         let file = dir.0.join("fake-freenet");
-        let (_, gateway) = run
+        let (_, mut gateway) = run
             .create_gateway(0, &file, &file, &file, 9000, 31337, &dir.0)
             .await
             .unwrap();
+        assert_eq!(gateway.state(), ProcessState::Running);
+        gateway.kill().unwrap();
+        // `sleep` ignores the request to stop, so Docker kills it with signal 9.
+        let killed = ProcessState::Exited("exit status: 137".to_string());
+        assert_eq!(gateway.state(), killed);
         std::mem::forget(gateway);
         // Gateway, router and peer; public and private network.
         assert_eq!(count_labelled(&run.docker, &path).await, (3, 2));

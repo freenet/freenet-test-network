@@ -1193,36 +1193,14 @@ fn generate_keypair(
 }
 
 fn dump_recent_logs(network: &TestNetwork) -> Result<()> {
-    const MAX_LOG_LINES: usize = 200;
-
-    let mut logs = network.read_logs()?;
-    let total = logs.len();
-    if total > MAX_LOG_LINES {
-        logs.drain(0..(total - MAX_LOG_LINES));
-    }
-
-    eprintln!(
-        "\n--- Network connectivity check failed; showing {} of {} log entries ---",
-        logs.len(),
-        total
-    );
-
-    for entry in logs {
-        let level = entry.level.as_deref().unwrap_or("INFO");
-        let ts_display = entry
-            .timestamp_raw
-            .clone()
-            .or_else(|| entry.timestamp.map(|ts| ts.to_rfc3339()));
-
-        if let Some(ts) = ts_display {
-            eprintln!("[{}] [{}] {}: {}", entry.peer_id, ts, level, entry.message);
-        } else {
-            eprintln!("[{}] {}: {}", entry.peer_id, level, entry.message);
-        }
-    }
-
-    eprintln!("--- End of network logs ---\n");
-
+    let logs = network.read_logs()?;
+    let nodes: Vec<_> = network
+        .gateways
+        .iter()
+        .chain(network.peers.iter())
+        .map(|node| (node.id(), node.process.state()))
+        .collect();
+    eprintln!("\n{}", crate::logs::failure_report(&nodes, &logs));
     Ok(())
 }
 

@@ -1,4 +1,7 @@
-use crate::{docker::DockerNatBackend, peer::TestPeer, run_lock::RunLock, Error, Result};
+use crate::{
+    docker::DockerNatBackend, peer::TestPeer, process::ProcessState, remote::PeerLocation,
+    run_lock::RunLock, Error, Result,
+};
 use chrono::Utc;
 use freenet_stdlib::{
     client_api::{
@@ -87,7 +90,8 @@ impl TestNetwork {
     /// Wait until the network is ready for use
     ///
     /// This checks that peers have formed connections and the network
-    /// is sufficiently connected for testing.
+    /// is sufficiently connected for testing. It fails at once, with the end of their logs,
+    /// when so many nodes have exited that the others cannot be enough.
     pub async fn wait_until_ready(&self) -> Result<()> {
         self.wait_until_ready_with_timeout(Duration::from_secs(30))
             .await
@@ -106,6 +110,8 @@ impl TestNetwork {
         );
 
         loop {
+            self.check_enough_nodes_left()?;
+
             if start.elapsed() > timeout {
                 // Log final detailed status on failure
                 let status = self.check_connectivity_detailed().await;
@@ -156,6 +162,45 @@ impl TestNetwork {
 
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// Fail if so many nodes have exited that the others cannot reach the required connectivity.
+    fn check_enough_nodes_left(&self) -> Result<()> {
+        let total = self.gateways.len() + self.peers.len();
+        let exited: Vec<_> = self
+            .gateways
+            .iter()
+            .chain(self.peers.iter())
+            // Asking a remote node takes a new SSH connection, which can hang.
+            .filter(|peer| matches!(peer.location(), PeerLocation::Local))
+            .filter_map(|peer| match peer.process.state() {
+                state @ ProcessState::Exited(_) => Some((peer, state)),
+                ProcessState::Running | ProcessState::Unknown(_) => None,
+            })
+            .collect();
+        let best_ratio = (total - exited.len()) as f64 / total as f64;
+        if exited.is_empty() || best_ratio >= self.min_connectivity {
+            return Ok(());
+        }
+
+        let mut message = format!(
+            "{} of {} nodes exited, so the network cannot reach {}% connectivity",
+            exited.len(),
+            total,
+            (self.min_connectivity * 100.0) as u8
+        );
+        for (peer, state) in exited {
+            let log = match peer.read_logs() {
+                Ok(entries) if entries.is_empty() => "(empty)".to_string(),
+                Ok(entries) => crate::logs::log_tail(&entries),
+                Err(err) => format!("(could not be read: {err})"),
+            };
+            message.push_str(&format!("\n{} {state}. End of its log:", peer.id()));
+            for line in log.lines() {
+                message.push_str(&format!("\n    {line}"));
+            }
+        }
+        Err(Error::ConnectivityFailed(message))
     }
 
     /// Check current network connectivity with detailed status
@@ -1829,14 +1874,14 @@ fn render_ring_template(data_json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_lock::Owner;
+    use crate::{process::ProcessState, run_lock::Owner};
 
     /// Stands in for a node, and checks when it is dropped that the run still counts as going.
     struct OwnedProcess(PathBuf);
 
     impl crate::process::PeerProcess for OwnedProcess {
-        fn is_running(&self) -> bool {
-            true
+        fn state(&self) -> ProcessState {
+            ProcessState::Running
         }
         fn kill(&mut self) -> Result<()> {
             Ok(())
