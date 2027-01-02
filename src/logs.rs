@@ -29,26 +29,23 @@ impl std::fmt::Display for LogEntry {
     }
 }
 
-/// The last entries of one node's log. The middle of a very long entry is left out: a
-/// backtrace belongs to the entry before it, and so does all output without timestamps.
-pub(crate) fn log_tail(entries: &[LogEntry]) -> String {
-    const ENTRIES: usize = 10;
-    const LINES_AT_EACH_END: usize = 15;
+/// How a node ended, and the end of its log.
+pub(crate) fn exit_report(id: &str, state: &ProcessState, logs: Result<Vec<LogEntry>>) -> String {
+    const LAST: usize = 10;
 
-    let mut tail = Vec::new();
-    for entry in &entries[entries.len().saturating_sub(ENTRIES)..] {
-        let text = entry.to_string();
-        let mut lines: Vec<_> = text.lines().map(str::to_string).collect();
-        let left_out = lines.len().saturating_sub(2 * LINES_AT_EACH_END);
-        if left_out > 0 {
-            lines.splice(
-                LINES_AT_EACH_END..LINES_AT_EACH_END + left_out,
-                [format!("... {left_out} lines left out ...")],
-            );
-        }
-        tail.extend(lines);
-    }
-    tail.join("\n")
+    let log = match logs {
+        Ok(entries) if entries.is_empty() => "(empty)".to_string(),
+        Ok(entries) => entries[entries.len().saturating_sub(LAST)..]
+            .iter()
+            .map(LogEntry::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(err) => format!("(could not be read: {err})"),
+    };
+    format!(
+        "{id} {state}. End of its log:\n    {}",
+        log.replace('\n', "\n    ")
+    )
 }
 
 /// What to print when a network does not become ready: how each node (ID and state) is
@@ -106,13 +103,7 @@ impl TestNetwork {
         // Use process read_logs() to fetch from Docker API if needed
         for peer in self.gateways.iter().chain(self.peers.iter()) {
             match peer.read_logs() {
-                Ok(peer_entries) => entries.extend(peer_entries.into_iter().map(|entry| {
-                    // The log of a remote node is read from a directory with another name.
-                    LogEntry {
-                        peer_id: peer.id().to_string(),
-                        ..entry
-                    }
-                })),
+                Ok(peer_entries) => entries.extend(peer_entries),
                 Err(e) => {
                     tracing::warn!("Failed to read logs from {}: {}", peer.id(), e);
                     // Fallback to reading from file if process read fails
@@ -369,18 +360,19 @@ mod tests {
     }
 
     #[test]
-    fn log_tail_keeps_both_ends_of_a_long_entry() {
+    fn exit_report_shows_the_last_entries_whole() {
         let mut log = entries("gw0", 0, 12);
-        let backtrace: Vec<_> = (0..100).map(|i| format!("line {i}")).collect();
-        log.push(parse_log_line("gw0", "thread 'main' panicked"));
-        log[12].message = format!("{}\n{}", log[12].message, backtrace.join("\n"));
+        log[11].message = "panicked\nbacktrace".to_string();
+        let state = ProcessState::Exited("exit status: 101".to_string());
 
-        let tail = log_tail(&log);
-        let lines: Vec<_> = tail.lines().collect();
-        assert_eq!(lines[0], "[gw0] [2027-01-01T00:00:03Z] INFO: gw0 entry 3");
-        assert_eq!(lines[9], "[gw0] thread 'main' panicked");
-        assert_eq!(lines[24], "... 71 lines left out ...");
-        assert_eq!(lines[39], "line 99");
-        assert_eq!(lines.len(), 40);
+        let report = exit_report("gw0", &state, Ok(log));
+        let lines: Vec<_> = report.lines().collect();
+        assert_eq!(lines[0], "gw0 exited (exit status: 101). End of its log:");
+        assert_eq!(
+            lines[1],
+            "    [gw0] [2027-01-01T00:00:02Z] INFO: gw0 entry 2"
+        );
+        assert!(lines[10].ends_with("INFO: panicked"), "{report}");
+        assert_eq!(lines[11..], ["    backtrace"]);
     }
 }

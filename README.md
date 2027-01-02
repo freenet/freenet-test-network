@@ -47,8 +47,9 @@ When a network fails to reach the desired connectivity threshold the builder now
 - Prints the first and last log entries of every node, merged **in chronological order**
 - Can optionally preserve each peer's data directory (including `peer.log`, configs, and keys) for later inspection
 
-If so many local or Docker nodes have exited that the threshold is out of reach, the builder
-does not wait for the timeout: it fails at once, and the error shows the end of their logs.
+If so many local or Docker nodes have exited that the threshold is out of reach, or every
+gateway has exited before any node connected, the builder does not wait for the timeout: it
+fails at once, and the error shows the end of their logs.
 
 Enable preservation with:
 

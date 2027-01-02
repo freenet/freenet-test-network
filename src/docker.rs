@@ -5,7 +5,7 @@
 //! when peers are on different networks.
 
 use crate::{
-    logs::LogEntry,
+    logs::{exit_report, LogEntry},
     process::{PeerProcess, ProcessState},
     run_lock::Owner,
     Error, Result,
@@ -26,6 +26,7 @@ use ipnetwork::Ipv4Network;
 use rand::Rng;
 use std::{
     collections::HashMap,
+    future::Future,
     net::Ipv4Addr,
     path::{Path, PathBuf},
     time::Duration,
@@ -468,19 +469,32 @@ fn process_state(container: ContainerState) -> ProcessState {
     }
 }
 
+/// Wait for Docker in code that is not async, on any kind of tokio runtime or on none.
+fn wait_for<T: Send>(work: impl Future<Output = T> + Send) -> T {
+    use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
+    match Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| handle.block_on(work))
+        }
+        // A current_thread runtime, as in a plain `#[tokio::test]`, cannot wait for work of its
+        // own here, so the work gets a thread with another runtime.
+        _ => std::thread::scope(|scope| {
+            let thread = scope.spawn(|| Runtime::new().expect("no runtime").block_on(work));
+            thread.join().expect("waiting for Docker failed")
+        }),
+    }
+}
+
 impl PeerProcess for DockerProcess {
     fn state(&self) -> ProcessState {
-        // Use blocking runtime to check container status
         let docker = self.docker.clone();
         let id = self.container_id.clone();
 
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                match docker.inspect_container(&id, None).await {
-                    Ok(info) => process_state(info.state.unwrap_or_default()),
-                    Err(err) => ProcessState::Unknown(err.to_string()),
-                }
-            })
+        wait_for(async {
+            match docker.inspect_container(&id, None).await {
+                Ok(info) => process_state(info.state.unwrap_or_default()),
+                Err(err) => ProcessState::Unknown(err.to_string()),
+            }
         })
     }
 
@@ -488,14 +502,12 @@ impl PeerProcess for DockerProcess {
         let docker = self.docker.clone();
         let id = self.container_id.clone();
 
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                // Stop container with timeout
-                let _ = docker
-                    .stop_container(&id, Some(StopContainerOptions { t: 5 }))
-                    .await;
-                Ok(())
-            })
+        wait_for(async {
+            // Stop container with timeout
+            let _ = docker
+                .stop_container(&id, Some(StopContainerOptions { t: 5 }))
+                .await;
+            Ok(())
         })
     }
 
@@ -508,37 +520,37 @@ impl PeerProcess for DockerProcess {
         let id = self.container_id.clone();
         let cache_path = self.local_log_cache.clone();
 
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                // Fetch logs from container
-                let options = LogsOptions::<String> {
-                    stdout: true,
-                    stderr: true,
-                    timestamps: true,
-                    ..Default::default()
-                };
+        wait_for(async {
+            // Fetch logs from container
+            let options = LogsOptions::<String> {
+                stdout: true,
+                stderr: true,
+                // Freenet writes its own. With Docker's in front, each line of a
+                // backtrace would count as an entry.
+                timestamps: false,
+                ..Default::default()
+            };
 
-                let mut logs = docker.logs(&id, Some(options));
-                let mut log_content = String::new();
+            let mut logs = docker.logs(&id, Some(options));
+            let mut log_content = String::new();
 
-                while let Some(log_result) = logs.next().await {
-                    match log_result {
-                        Ok(LogOutput::StdOut { message }) | Ok(LogOutput::StdErr { message }) => {
-                            log_content.push_str(&String::from_utf8_lossy(&message));
-                        }
-                        _ => {}
+            while let Some(log_result) = logs.next().await {
+                match log_result {
+                    Ok(LogOutput::StdOut { message }) | Ok(LogOutput::StdErr { message }) => {
+                        log_content.push_str(&String::from_utf8_lossy(&message));
                     }
+                    _ => {}
                 }
+            }
 
-                // Write to cache file
-                if let Some(parent) = cache_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&cache_path, &log_content)?;
+            // Write to cache file
+            if let Some(parent) = cache_path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&cache_path, &log_content)?;
 
-                // Parse logs
-                crate::logs::read_log_file(&cache_path)
-            })
+            // Parse logs
+            crate::logs::read_log_file(&cache_path)
         })
     }
 }
@@ -1254,12 +1266,12 @@ WORKDIR /app
             .await
             .map_err(|e| Error::Other(anyhow::anyhow!("Failed to start gateway: {}", e)))?;
 
-        // Apply network emulation if configured
-        self.apply_network_emulation(&container_id, &container_name)
-            .await?;
-
-        // Get the Docker-allocated host port by inspecting the running container
-        let host_ws_port = self.get_container_host_port(&container_id, ws_port).await?;
+        let process = self.process(
+            &container_id,
+            &container_name,
+            run_root.join(format!("gw{}", index)),
+        );
+        let host_ws_port = self.finish_start(&process, ws_port, None).await?;
 
         let info = DockerPeerInfo {
             container_id: container_id.clone(),
@@ -1274,8 +1286,6 @@ WORKDIR /app
 
         self.peer_containers.insert(index, info.clone());
 
-        let local_log_cache = run_root.join(format!("gw{}", index)).join("peer.log");
-
         tracing::info!(
             "Created gateway {} at {} (ws: localhost:{})",
             container_name,
@@ -1283,15 +1293,46 @@ WORKDIR /app
             host_ws_port
         );
 
-        Ok((
-            info,
-            DockerProcess {
-                docker: self.docker.clone(),
-                container_id,
-                container_name,
-                local_log_cache,
-            },
-        ))
+        Ok((info, process))
+    }
+
+    /// The node in a container that has been started. Its log is saved in `data_dir`.
+    fn process(&self, id: &str, name: &str, data_dir: PathBuf) -> DockerProcess {
+        DockerProcess {
+            docker: self.docker.clone(),
+            container_id: id.to_string(),
+            container_name: name.to_string(),
+            local_log_cache: data_dir.join("peer.log"),
+        }
+    }
+
+    /// Do what can only be done in a running container, and return the host port of the
+    /// WebSocket API. If the node has exited by then, the error shows its log.
+    async fn finish_start(
+        &self,
+        process: &DockerProcess,
+        ws_port: u16,
+        shell_command: Option<&str>,
+    ) -> Result<u16> {
+        let id = &process.container_id;
+        let steps = async {
+            self.apply_network_emulation(id, &process.container_name)
+                .await?;
+            // Docker chose the port when it started the container
+            let host_ws_port = self.get_container_host_port(id, ws_port).await?;
+            if let Some(command) = shell_command {
+                self.exec_in_container(id, &["sh", "-c", command]).await?;
+            }
+            Ok(host_ws_port)
+        };
+        steps.await.map_err(|err| match process.state() {
+            state @ ProcessState::Exited(_) => Error::PeerStartupFailed(exit_report(
+                &process.container_name,
+                &state,
+                process.read_logs(),
+            )),
+            ProcessState::Running | ProcessState::Unknown(_) => err,
+        })
     }
 
     /// Create a peer container behind NAT
@@ -1439,26 +1480,19 @@ WORKDIR /app
             .await
             .map_err(|e| Error::Other(anyhow::anyhow!("Failed to start peer: {}", e)))?;
 
-        // Apply network emulation if configured
-        self.apply_network_emulation(&container_id, &container_name)
-            .await?;
-
-        // Get the Docker-allocated host port by inspecting the running container
-        let host_ws_port = self.get_container_host_port(&container_id, ws_port).await?;
-
+        let process = self.process(
+            &container_id,
+            &container_name,
+            run_root.join(format!("peer{}", index)),
+        );
         // Configure routing: traffic to public network goes through NAT router
         // Keep default route via bridge for Docker port forwarding (WebSocket access from host)
         let router_gateway = host_in(private_subnet, 254);
         let public_subnet = self.config.public_subnet;
-        self.exec_in_container(
-            &container_id,
-            &[
-                "sh",
-                "-c",
-                &format!("ip route add {} via {}", public_subnet, router_gateway),
-            ],
-        )
-        .await?;
+        let add_route = format!("ip route add {} via {}", public_subnet, router_gateway);
+        let host_ws_port = self
+            .finish_start(&process, ws_port, Some(&add_route))
+            .await?;
 
         let info = DockerPeerInfo {
             container_id: container_id.clone(),
@@ -1473,8 +1507,6 @@ WORKDIR /app
 
         self.peer_containers.insert(index, info.clone());
 
-        let local_log_cache = run_root.join(format!("peer{}", index)).join("peer.log");
-
         tracing::info!(
             "Created peer {} at {} behind NAT {} (ws: localhost:{})",
             container_name,
@@ -1483,15 +1515,7 @@ WORKDIR /app
             host_ws_port
         );
 
-        Ok((
-            info,
-            DockerProcess {
-                docker: self.docker.clone(),
-                container_id,
-                container_name,
-                local_log_cache,
-            },
-        ))
+        Ok((info, process))
     }
 
     /// Copy a file into a container (public version)
@@ -1860,7 +1884,6 @@ impl Drop for DockerNatBackend {
 
             // Block until cleanup completes - important for ensuring resources are freed
             // even on panic or ctrl-c.
-            // If we're already in a runtime, use block_in_place; otherwise create a new runtime.
             let cleanup = async {
                 // Stop and remove containers in parallel for faster cleanup
                 let container_futures = containers.into_iter().map(|container_id| {
@@ -1900,17 +1923,7 @@ impl Drop for DockerNatBackend {
                 tracing::info!("Docker NAT backend cleanup complete");
             };
 
-            // Try to use existing runtime first (if we're in async context)
-            // Otherwise fall back to creating a new runtime
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                tokio::task::block_in_place(|| {
-                    handle.block_on(cleanup);
-                });
-            } else if let Ok(rt) = tokio::runtime::Runtime::new() {
-                rt.block_on(cleanup);
-            } else {
-                tracing::error!("Failed to create runtime for cleanup");
-            }
+            wait_for(cleanup);
         }
     }
 }

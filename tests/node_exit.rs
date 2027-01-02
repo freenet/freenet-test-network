@@ -1,6 +1,6 @@
 //! What the harness does when a node process ends by itself, tested with a fake node.
 
-use freenet_test_network::{FreenetBinary, NetworkBuilder, TestNetwork};
+use freenet_test_network::{Backend, DockerNatConfig, FreenetBinary, NetworkBuilder, TestNetwork};
 use std::path::Path;
 use std::sync::Once;
 use std::time::{Duration, Instant};
@@ -82,4 +82,19 @@ async fn is_running_tells_an_exited_node_from_a_running_one() {
     }
     assert!(network.gateway(0).is_running());
     assert!(network.peer(1).is_running());
+}
+
+/// Run with `cargo test --test node_exit -- --ignored`.
+#[tokio::test]
+#[ignore = "needs Docker"]
+async fn docker_build_shows_the_log_of_a_node_that_exited() {
+    let network = || fake_network().backend(Backend::DockerNat(DockerNatConfig::default()));
+    for network in [
+        network().gateway_extra_args(0, ["--fail"]),
+        network().peer_extra_args(0, ["--fail"]),
+    ] {
+        let err = network.build().await.err().unwrap().to_string();
+        assert!(err.contains("exit status: 1"), "{err}");
+        assert!(err.contains("port already in use"), "{err}");
+    }
 }

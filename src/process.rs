@@ -284,6 +284,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_process_says_how_it_ended() {
+        let dir = std::env::temp_dir().join(format!("ftn-process-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sh = |script: &str| {
+            let args = ["-c".to_string(), script.to_string()];
+            spawn_local_peer(Path::new("/bin/sh"), &args, &dir, &[]).unwrap()
+        };
+
+        let mut running = sh("exec sleep 60");
+        assert_eq!(running.state(), ProcessState::Running);
+        running.kill().unwrap();
+        let killed = ProcessState::Exited("signal: 9 (SIGKILL)".to_string());
+        assert_eq!(running.state(), killed);
+
+        let mut ended = sh("exit 3");
+        while ended.state() == ProcessState::Running {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        ended.kill().unwrap();
+        let status_3 = ProcessState::Exited("exit status: 3".to_string());
+        assert_eq!(ended.state(), status_3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn test_shell_escape() {
         assert_eq!(shell_escape("simple"), "simple");
         assert_eq!(shell_escape("/path/to/file"), "/path/to/file");

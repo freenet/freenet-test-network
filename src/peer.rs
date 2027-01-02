@@ -64,7 +64,12 @@ impl TestPeer {
 
     /// Read logs from this peer (fetches from Docker if needed)
     pub fn read_logs(&self) -> Result<Vec<crate::logs::LogEntry>> {
-        self.process.read_logs()
+        let mut entries = self.process.read_logs()?;
+        for entry in &mut entries {
+            // The log of a remote node is read from a directory with another name.
+            entry.peer_id.clone_from(&self.id);
+        }
+        Ok(entries)
     }
 
     /// Check if the peer process is still running
