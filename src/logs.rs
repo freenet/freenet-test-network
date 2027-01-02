@@ -1,6 +1,7 @@
-use crate::{Result, TestNetwork};
+use crate::{process::ProcessState, Result, TestNetwork};
 use chrono::{DateTime, Utc};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -13,6 +14,73 @@ pub struct LogEntry {
     pub timestamp: Option<DateTime<Utc>>,
     pub level: Option<String>,
     pub message: String,
+}
+
+impl std::fmt::Display for LogEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}]", self.peer_id)?;
+        if let Some(timestamp) = &self.timestamp_raw {
+            write!(f, " [{timestamp}]")?;
+        }
+        if let Some(level) = &self.level {
+            write!(f, " {level}:")?;
+        }
+        write!(f, " {}", self.message)
+    }
+}
+
+/// How a node ended, and the end of its log.
+pub(crate) fn exit_report(id: &str, state: &ProcessState, logs: Result<Vec<LogEntry>>) -> String {
+    const LAST: usize = 10;
+
+    let log = match logs {
+        Ok(entries) if entries.is_empty() => "(empty)".to_string(),
+        Ok(entries) => entries[entries.len().saturating_sub(LAST)..]
+            .iter()
+            .map(LogEntry::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(err) => format!("(could not be read: {err})"),
+    };
+    format!(
+        "{id} {state}. End of its log:\n    {}",
+        log.replace('\n', "\n    ")
+    )
+}
+
+/// What to print when a network does not become ready: how each node (ID and state) is
+/// doing, then the first and last entries of each node's log, in the order of `logs`.
+pub(crate) fn failure_report(nodes: &[(&str, ProcessState)], logs: &[LogEntry]) -> String {
+    // A node that fails at startup says why in its first entries.
+    const FIRST: usize = 25;
+    const LAST: usize = 75;
+
+    let mut totals: HashMap<&str, usize> = HashMap::new();
+    for entry in logs {
+        *totals.entry(&entry.peer_id).or_default() += 1;
+    }
+
+    let mut report = String::from("--- Network connectivity check failed ---\n");
+    for (id, state) in nodes {
+        let total = totals.get(id).copied().unwrap_or(0);
+        report.push_str(&format!("{id}: {state}, {total} log entries"));
+        let left_out = total.saturating_sub(FIRST + LAST);
+        if left_out > 0 {
+            report.push_str(&format!(" ({left_out} left out after the first {FIRST})"));
+        }
+        report.push('\n');
+    }
+
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    for entry in logs {
+        let index = seen.entry(&entry.peer_id).or_default();
+        if *index < FIRST || *index + LAST >= totals[entry.peer_id.as_str()] {
+            report.push_str(&format!("{entry}\n"));
+        }
+        *index += 1;
+    }
+    report.push_str("--- End of network logs ---\n");
+    report
 }
 
 impl TestNetwork {
@@ -235,4 +303,76 @@ fn strip_ansi_codes(input: &str) -> String {
     }
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Entries of one node, one per second from `start` on.
+    fn entries(peer_id: &str, start: u32, count: u32) -> Vec<LogEntry> {
+        (start..start + count)
+            .map(|i| {
+                let line = format!(
+                    "2027-01-01T00:{:02}:{:02}Z INFO {peer_id} entry {}",
+                    i / 60,
+                    i % 60,
+                    i - start
+                );
+                parse_log_line(peer_id, &line)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn report_shows_the_whole_log_of_a_node_that_exited_early() {
+        let mut logs = entries("gw0", 0, 7);
+        logs.extend(entries("peer1", 7, 300));
+        logs.extend(entries("peer2", 307, 100));
+        let nodes = [
+            ("gw0", ProcessState::Exited("exit status: 1".to_string())),
+            ("peer1", ProcessState::Running),
+            ("peer2", ProcessState::Running),
+            ("peer3", ProcessState::Unknown("no answer".to_string())),
+        ];
+        let report = failure_report(&nodes, &logs);
+        let lines: Vec<_> = report.lines().collect();
+
+        assert_eq!(
+            lines[1..5],
+            [
+                "gw0: exited (exit status: 1), 7 log entries",
+                "peer1: running, 300 log entries (200 left out after the first 25)",
+                "peer2: running, 100 log entries",
+                "peer3: state unknown (no answer), 0 log entries",
+            ]
+        );
+        let shown: Vec<_> = lines[5..lines.len() - 1]
+            .iter()
+            .map(|line| line.split_once("INFO: ").unwrap().1.to_string())
+            .collect();
+        let expected: Vec<_> = (0..7)
+            .map(|i| format!("gw0 entry {i}"))
+            .chain((0..25).chain(225..300).map(|i| format!("peer1 entry {i}")))
+            .chain((0..100).map(|i| format!("peer2 entry {i}")))
+            .collect();
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn exit_report_shows_the_last_entries_whole() {
+        let mut log = entries("gw0", 0, 12);
+        log[11].message = "panicked\nbacktrace".to_string();
+        let state = ProcessState::Exited("exit status: 101".to_string());
+
+        let report = exit_report("gw0", &state, Ok(log));
+        let lines: Vec<_> = report.lines().collect();
+        assert_eq!(lines[0], "gw0 exited (exit status: 101). End of its log:");
+        assert_eq!(
+            lines[1],
+            "    [gw0] [2027-01-01T00:00:02Z] INFO: gw0 entry 2"
+        );
+        assert!(lines[10].ends_with("INFO: panicked"), "{report}");
+        assert_eq!(lines[11..], ["    backtrace"]);
+    }
 }

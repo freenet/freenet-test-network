@@ -1,4 +1,7 @@
-use crate::{docker::DockerNatBackend, peer::TestPeer, run_lock::RunLock, Error, Result};
+use crate::{
+    docker::DockerNatBackend, logs::exit_report, peer::TestPeer, process::ProcessState,
+    remote::PeerLocation, run_lock::RunLock, Error, Result,
+};
 use chrono::Utc;
 use freenet_stdlib::{
     client_api::{
@@ -87,7 +90,9 @@ impl TestNetwork {
     /// Wait until the network is ready for use
     ///
     /// This checks that peers have formed connections and the network
-    /// is sufficiently connected for testing.
+    /// is sufficiently connected for testing. It fails at once, with the end of their logs,
+    /// when so many nodes have exited that the others cannot be enough. Nodes on remote
+    /// machines are not checked for that.
     pub async fn wait_until_ready(&self) -> Result<()> {
         self.wait_until_ready_with_timeout(Duration::from_secs(30))
             .await
@@ -131,6 +136,7 @@ impl TestNetwork {
                 tracing::info!("Network ready: {:.1}% connectivity", status.ratio * 100.0);
                 return Ok(());
             }
+            self.check_enough_nodes_left(status.connected_peers)?;
 
             // Log progress periodically (every 10 seconds)
             if last_progress_log.elapsed() >= progress_interval {
@@ -156,6 +162,46 @@ impl TestNetwork {
 
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
+    }
+
+    /// Fail if so many nodes have exited that the others cannot reach the required
+    /// connectivity. `connected` is how many nodes have a connection now.
+    fn check_enough_nodes_left(&self, connected: usize) -> Result<()> {
+        let total = self.gateways.len() + self.peers.len();
+        let exited: Vec<_> = self
+            .gateways
+            .iter()
+            .chain(self.peers.iter())
+            // Asking a remote node takes a new SSH connection, which can hang.
+            .filter(|peer| matches!(peer.location(), PeerLocation::Local))
+            .filter_map(|peer| match peer.process.state() {
+                state @ ProcessState::Exited(_) => Some((peer, state)),
+                ProcessState::Running | ProcessState::Unknown(_) => None,
+            })
+            .collect();
+        if exited.is_empty() {
+            return Ok(());
+        }
+        let left = total - exited.len();
+        let too_few = (left as f64 / total as f64) < self.min_connectivity;
+        // Nodes find each other through a gateway, and it takes two for a connection.
+        let gateways_exited = exited.iter().filter(|(peer, _)| peer.is_gateway()).count();
+        let isolated = connected == 0 && (left < 2 || gateways_exited == self.gateways.len());
+        if !too_few && !isolated {
+            return Ok(());
+        }
+
+        let mut message = format!(
+            "{} of {} nodes exited, so the network cannot reach {}% connectivity",
+            exited.len(),
+            total,
+            (self.min_connectivity * 100.0) as u8
+        );
+        for (peer, state) in exited {
+            message.push('\n');
+            message.push_str(&exit_report(peer.id(), &state, peer.read_logs()));
+        }
+        Err(Error::ConnectivityFailed(message))
     }
 
     /// Check current network connectivity with detailed status
@@ -1829,14 +1875,14 @@ fn render_ring_template(data_json: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_lock::Owner;
+    use crate::{process::ProcessState, run_lock::Owner};
 
     /// Stands in for a node, and checks when it is dropped that the run still counts as going.
     struct OwnedProcess(PathBuf);
 
     impl crate::process::PeerProcess for OwnedProcess {
-        fn is_running(&self) -> bool {
-            true
+        fn state(&self) -> ProcessState {
+            ProcessState::Running
         }
         fn kill(&mut self) -> Result<()> {
             Ok(())
@@ -1855,21 +1901,78 @@ mod tests {
         }
     }
 
+    fn node(id: &str, process: impl crate::process::PeerProcess + Send + 'static) -> TestPeer {
+        TestPeer {
+            id: id.to_string(),
+            is_gateway: id.starts_with("gw"),
+            ws_port: 0,
+            network_port: 0,
+            network_address: "127.0.0.1".to_string(),
+            data_dir: PathBuf::new(),
+            process: Box::new(process),
+            public_key_path: None,
+            location: PeerLocation::Local,
+        }
+    }
+
+    /// Stands in for a node in a given state.
+    struct StateOnly(ProcessState);
+
+    impl crate::process::PeerProcess for StateOnly {
+        fn state(&self) -> ProcessState {
+            self.0.clone()
+        }
+        fn kill(&mut self) -> Result<()> {
+            Ok(())
+        }
+        fn log_path(&self) -> PathBuf {
+            PathBuf::new()
+        }
+        fn read_logs(&self) -> Result<Vec<crate::logs::LogEntry>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn waiting_ends_only_when_the_nodes_left_cannot_be_enough() {
+        let running = || ProcessState::Running;
+        let exited = || ProcessState::Exited("exit status: 1".to_string());
+        let unknown = || ProcessState::Unknown("no answer".to_string());
+        // States of a gateway and two peers, required ratio, connected nodes, keep waiting?
+        let cases = [
+            ([running(), running(), running()], 1.0, 0, true),
+            ([unknown(), unknown(), unknown()], 1.0, 0, true),
+            ([running(), exited(), running()], 1.0, 2, false),
+            ([running(), exited(), running()], 0.5, 0, true),
+            // Without the gateway, only peers that already have a connection can go on.
+            ([exited(), running(), running()], 0.5, 0, false),
+            ([exited(), running(), running()], 0.5, 1, true),
+            // A node that is alone has nothing to connect to.
+            ([running(), exited(), exited()], 0.3, 0, false),
+        ];
+        let dir = std::env::temp_dir().join(format!("ftn-nodes-left-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (states, required, connected, keep_waiting) in cases {
+            let case = format!("{states:?}, {required}, {connected}");
+            let [gateway, peer1, peer2] = states.map(StateOnly);
+            let network = TestNetwork::new(
+                vec![node("gw0", gateway)],
+                vec![node("peer1", peer1), node("peer2", peer2)],
+                required,
+                dir.clone(),
+                RunLock::acquire(&dir).unwrap(),
+            );
+            let result = network.check_enough_nodes_left(connected);
+            assert_eq!(result.is_ok(), keep_waiting, "{case}: {result:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn run_counts_as_going_until_its_peers_are_gone() {
         let dir = std::env::temp_dir().join(format!("ftn-drop-order-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let peer = TestPeer {
-            id: "gw0".to_string(),
-            is_gateway: true,
-            ws_port: 0,
-            network_port: 0,
-            network_address: "127.0.0.1".to_string(),
-            data_dir: dir.clone(),
-            process: Box::new(OwnedProcess(dir.clone())),
-            public_key_path: None,
-            location: crate::remote::PeerLocation::Local,
-        };
+        let peer = node("gw0", OwnedProcess(dir.clone()));
         let lock = RunLock::acquire(&dir).unwrap();
         let network = TestNetwork::new(vec![peer], Vec::new(), 1.0, dir.clone(), lock);
         drop(network);

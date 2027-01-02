@@ -1,4 +1,8 @@
-use crate::{process::PeerProcess, remote::PeerLocation, Result};
+use crate::{
+    process::{PeerProcess, ProcessState},
+    remote::PeerLocation,
+    Result,
+};
 use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 
@@ -60,12 +64,17 @@ impl TestPeer {
 
     /// Read logs from this peer (fetches from Docker if needed)
     pub fn read_logs(&self) -> Result<Vec<crate::logs::LogEntry>> {
-        self.process.read_logs()
+        let mut entries = self.process.read_logs()?;
+        for entry in &mut entries {
+            // The log of a remote node is read from a directory with another name.
+            entry.peer_id.clone_from(&self.id);
+        }
+        Ok(entries)
     }
 
     /// Check if the peer process is still running
     pub fn is_running(&self) -> bool {
-        self.process.is_running()
+        self.process.state() == ProcessState::Running
     }
 
     /// Kill the peer process
